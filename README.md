@@ -9,8 +9,7 @@ Experimental Lilu plugin for enabling the built-in Realtek infrared camera on th
 - USB vendor ID: `0x0BDA`
 - USB product ID: `0x58F4`
 - UVC version: `0x0150`
-- macOS Tahoe 26.5
-- Darwin 25.5.0
+- macOS Tahoe 26.5 (Darwin 25.5.0) and 26.6 (25G72, Darwin 25.6.0)
 - Intel x86_64 Hackintosh
 - Lilu 1.7.2
 
@@ -46,14 +45,26 @@ length = bcdUVC >= 0x0150 ? 48 : 34;
 
 RealtekUVCFix is a Lilu plugin.
 
-It hooks the shared-cache page validation path and replaces one verified 17-byte instruction pattern in `UVCFamily.framework` while the dyld shared cache is mapped.
+It hooks the shared-cache page validation path (`cs_validate_page`) and replaces verified instruction patterns in the UVC frameworks while the dyld shared cache is mapped:
+
+- Probe/Commit control length in `UVCFamily.framework` (the root cause above)
+- IR support: maps the Realtek IR format to `L008`, gives the IR function its own camera ID, corrects the `L008` row width, and filters unilluminated IR frames
+
+Patched pages are file-backed, so macOS can drop them and reload the original bytes from disk. The patches are reapplied on every page-in.
+
+The shared cache is an APFS-compressed file. Once a patched page is resident, macOS cannot page in an evicted neighbour from the same compression chunk, and the camera service dies with `SIGBUS` ("compressed data hash mismatch"). RealtekUVCFix reads each compression chunk that holds a patch once and keeps it wired read-only for the rest of the boot. The wiring is released right before volumes are unmounted at shutdown.
 
 It does not modify the System volume or the dyld shared cache on disk.
 
 ## Installation
 
-1. Download `RealtekUVCFix.kext` from the latest release.
-2. Copy it to `EFI/OC/Kexts`.
+1. Download `RealtekUVCFix-<version>-RELEASE.zip` from the latest release and check it against the `.sha256` file:
+
+   ```bash
+   shasum -a 256 -c RealtekUVCFix-<version>-RELEASE.zip.sha256
+   ```
+
+2. Copy `RealtekUVCFix.kext` from the zip to `EFI/OC/Kexts`.
 3. Add it to `Kernel -> Add` after `Lilu.kext`.
 4. Reboot.
 
@@ -64,16 +75,21 @@ Lilu.kext
 RealtekUVCFix.kext
 ```
 
-Optional debug boot arguments:
+A wrong load order can make `UVCAssistant` crash on every launch with a code-signing "invalid page" error, so the camera never appears.
+
+Boot arguments:
+
+| Argument | Effect |
+| --- | --- |
+| `-ruvcoff` | Disable the plugin |
+| `-ruvcnowire` | Disable compression-chunk wiring (patches are still applied) |
+| `-ruvcdbg` | Verbose plugin logging (DEBUG builds of RealtekUVCFix and Lilu only) |
+| `-ruvcbeta` | Allow loading on unsupported newer macOS versions |
+
+Recommended debug set:
 
 ```text
 -liludbgall -ruvcdbg keepsyms=1 debug=0x100
-```
-
-Disable the plugin with:
-
-```text
--ruvcoff
 ```
 
 ## Verification
@@ -86,7 +102,17 @@ kmutil showloaded | grep -iE 'Lilu|RealtekUVCFix'
 
 Then test the IR camera in QuickTime, Photo Booth, FaceTime, or another AVFoundation application.
 
+If the camera does not appear, check whether the camera service is being killed:
+
+```bash
+/usr/bin/log show --last 10m --predicate 'eventMessage CONTAINS "UVCAssistant"' --style compact
+```
+
 ## Building
+
+Every push to `main` and every pull request is built by GitHub Actions (`.github/workflows/build.yml`). The workflow runs the host-side tests, builds the Release kext, and uploads the zip and its checksum as an artifact. When a push to `main` carries a `MODULE_VERSION` that has no `v<version>` tag yet, it publishes a GitHub release for that version. To release, bump `MODULE_VERSION` in `RealtekUVCFix.xcodeproj/project.pbxproj` and push.
+
+To build locally:
 
 Dependencies:
 
@@ -112,13 +138,21 @@ xcodebuild \
   build
 ```
 
+The zip is written to `build/Release/`.
+
+Run the host-side tests from the repository root:
+
+```bash
+for t in repatch wire shutdown; do clang++ -std=c++17 -I Tests/stubs -DPRODUCT_NAME=RealtekUVCFix -DMODULE_VERSION=0.0.0 "Tests/${t}_test.cpp" -o "/tmp/${t}_test" && "/tmp/${t}_test"; done
+```
+
 ## Compatibility
 
 Currently verified only on:
 
 - Dell Precision 5540
 - Realtek IR camera `0BDA:58F4`
-- macOS Tahoe 26.5
+- macOS Tahoe 26.5 and 26.6 (25G72)
 - Intel x86_64
 
 The patch is tied to a byte pattern found in the tested macOS build. Compatibility with other Dell models, other Realtek cameras, or later macOS builds has not yet been verified.
