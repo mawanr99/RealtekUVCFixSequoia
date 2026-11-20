@@ -17,6 +17,7 @@ MacKernelSDK/
 
 # Local backups
 *.bak
+*.bak-*
 *.backup
 *.before-*
 *.skeleton.cpp

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <sys/types.h>
 
 #ifndef PAGE_SIZE
 #define PAGE_SIZE 4096
@@ -34,6 +35,7 @@ T FunctionCast(T, mach_vm_address_t original) {
 
 enum class KernelVersion { BigSur = 20, Sequoia = 24, Tahoe = 25 };
 inline KernelVersion getKernelVersion() { return KernelVersion::Tahoe; }
+inline bool checkKernelArgument(const char *) { return false; }
 
 inline int vn_getpath(vnode_t vnode, char *path, int *) {
     vnGetPathCalls++;
@@ -56,6 +58,8 @@ struct KernelPatcher {
     };
 
     bool routeMultipleLong(size_t, RouteRequest *, size_t) { return true; }
+    mach_vm_address_t solveSymbol(size_t, const char *) { return 0; }
+    void clearError() {}
 
     static bool findAndReplace(void *data, size_t dataSize,
                                const void *find, size_t findSize,
@@ -71,6 +75,76 @@ struct KernelPatcher {
         return false;
     }
 };
+
+// Kernel services used by the chunk wiring. Each records its calls.
+typedef int kern_return_t;
+#define KERN_SUCCESS 0
+#define KERN_MEMORY_ERROR 10
+
+typedef uint64_t upl_control_flags_t;
+typedef struct UplStub *upl_t;
+#define UPL_COPYOUT_FROM 0x00000001ULL
+#define UPL_SET_INTERNAL 0x00000040ULL
+#define UPL_SET_LITE     0x00000400ULL
+#define UPL_SET_IO_WIRE  0x00001000ULL
+#define VM_KERN_MEMORY_FILE 20
+
+typedef struct ThreadCallStub *thread_call_t;
+typedef void *thread_call_param_t;
+typedef void (*thread_call_func_t)(thread_call_param_t, thread_call_param_t);
+inline int threadCallEnters = 0;
+inline int threadCallDelayedEnters = 0;
+inline thread_call_t thread_call_allocate(thread_call_func_t, thread_call_param_t) {
+    return reinterpret_cast<thread_call_t>(0x3000);
+}
+inline bool thread_call_enter(thread_call_t) { threadCallEnters++; return false; }
+inline bool thread_call_enter_delayed(thread_call_t, uint64_t) { threadCallDelayedEnters++; return false; }
+inline int threadCallCancels = 0;
+inline bool thread_call_cancel(thread_call_t) { threadCallCancels++; return false; }
+inline void clock_interval_to_deadline(uint32_t, uint32_t, uint64_t *deadline) { *deadline = 1; }
+enum { kSecondScale = 1000 * 1000 * 1000 };
+
+struct IOLock {};
+inline IOLock *IOLockAlloc() { static IOLock lock; return &lock; }
+inline void IOLockLock(IOLock *) {}
+inline void IOLockUnlock(IOLock *) {}
+
+typedef void *kauth_cred_t;
+typedef void *proc_t;
+enum uio_rw { UIO_READ, UIO_WRITE };
+enum uio_seg { UIO_SYSSPACE = 2 };
+inline kauth_cred_t kauth_cred_get() { return nullptr; }
+inline proc_t current_proc() { return nullptr; }
+inline uint32_t vnode_vid(vnode_t) { return 7; }
+inline int vnode_getwithvid(vnode_t, uint32_t vid) { return vid == 7 ? 0 : 2; }
+inline int vnode_put(vnode_t) { return 0; }
+inline int vnodeRefCount = 0;
+inline int vnodeReleCount = 0;
+inline int vnode_ref(vnode_t) { vnodeRefCount++; return 0; }
+inline void vnode_rele(vnode_t) { vnodeReleCount++; }
+
+inline upl_t committedUpls[16];
+inline int committedUplCount = 0;
+inline int ubc_upl_commit(upl_t upl) {
+    if (committedUplCount < 16)
+        committedUpls[committedUplCount++] = upl;
+    return KERN_SUCCESS;
+}
+
+// Ordered log of reads and wires: {'R' or 'W', file offset, size}.
+struct KernelEvent { char kind; uint64_t offset; uint64_t size; };
+inline KernelEvent kernelEvents[64];
+inline int kernelEventCount = 0;
+inline void recordEvent(char kind, uint64_t offset, uint64_t size) {
+    if (kernelEventCount < 64)
+        kernelEvents[kernelEventCount++] = {kind, offset, size};
+}
+inline int vn_rdwr(enum uio_rw, vnode_t, caddr_t, int len, int64_t offset, enum uio_seg, int,
+                   kauth_cred_t, int *resid, proc_t) {
+    recordEvent('R', static_cast<uint64_t>(offset), static_cast<uint64_t>(len));
+    *resid = 0;
+    return 0;
+}
 
 struct LiluAPI {
     enum Requirements { AllowNormal };
