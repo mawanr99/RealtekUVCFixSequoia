@@ -7,11 +7,22 @@
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_user.hpp>
 
+#include <IOKit/IOLib.h>
+#include <kern/clock.h>
+#include <kern/thread_call.h>
+#include <mach/memory_object_types.h>
+#include <sys/ubc.h>
+#include <sys/uio.h>
 #include <sys/vnode.h>
+
+#ifndef VM_KERN_MEMORY_FILE
+#define VM_KERN_MEMORY_FILE 20
+#endif
 
 #define MODULE_SHORT "ruvc"
 
 static mach_vm_address_t originalCsValidatePage {};
+static mach_vm_address_t originalShutdownNotification {};
 static vnode_t cacheVnode {};
 
 struct UVCPatch {
@@ -474,6 +485,189 @@ static bool isSharedCacheVnode(vnode_t vnode) {
         UserPatcher::matchSharedCachePath(path);
 }
 
+// Compression-chunk wiring
+//
+// The shared cache is an APFS-compressed file. Once a patched page is
+// resident, macOS cannot page in an evicted neighbour from the same
+// compression chunk: APFS reports "compressed data hash mismatch" and the
+// faulting process dies with SIGBUS. Each chunk that holds a patch is read
+// through the file once (that path still works) and then wired for the rest
+// of the boot, so none of its pages is paged in again and no patch is lost.
+//
+// The wiring is read-only (UPL_COPYOUT_FROM), which neither pushes
+// copy-on-write copies nor taints pages. Never wire these pages for write or
+// with mlock(): that left unsigned page copies that killed UVCAssistant on
+// every launch until reboot.
+//
+// ponytail: assumes 64 KB APFS compression chunks. Raise compressionChunk if
+// a future macOS uses larger ones.
+//
+// The wiring pins the cache vnode on Preboot, so it is released at the
+// shutdown stage right before the kernel unmounts volumes (see
+// patchedShutdownNotification). Otherwise Preboot's unmount never finishes.
+static constexpr uint64_t compressionChunk = 0x10000;
+static constexpr uint32_t maxWireAttempts = 30;
+
+using t_ubcGetObject = void *(*)(vnode_t, int);
+using t_objectIoplRequest = kern_return_t (*)(
+    void *object,
+    uint64_t offset,
+    uint32_t size,
+    upl_t *upl,
+    void *pageList,
+    unsigned int *pageListCount,
+    upl_control_flags_t flags,
+    uint16_t tag
+);
+
+static t_ubcGetObject ubcGetObject {};
+static t_objectIoplRequest objectIoplRequest {};
+static thread_call_t wireCall {};
+static IOLock *wireLock {};
+static uint32_t cacheVnodeVid {};
+static uint64_t wiredChunks[arrsize(sites)] {};
+static upl_t wiredUpls[arrsize(sites)] {};
+static size_t wiredChunkCount {};
+static uint32_t wireAttempts {};
+static bool shuttingDown {};
+
+static bool isChunkWired(uint64_t chunk) {
+    for (size_t i = 0; i < wiredChunkCount; i++) {
+        if (wiredChunks[i] == chunk)
+            return true;
+    }
+    return false;
+}
+
+// Returns the UPL that keeps the chunk wired, or nullptr on failure.
+static upl_t wireChunk(vnode_t vnode, uint64_t chunk) {
+    static uint8_t buffer[compressionChunk];
+    int resid = 0;
+
+    int error = vn_rdwr(
+        UIO_READ,
+        vnode,
+        reinterpret_cast<caddr_t>(buffer),
+        static_cast<int>(compressionChunk),
+        static_cast<off_t>(chunk),
+        UIO_SYSSPACE,
+        0,
+        kauth_cred_get(),
+        &resid,
+        nullptr  // only consulted for user-space buffers
+    );
+
+    if (error != 0) {
+        SYSLOG(MODULE_SHORT, "reading chunk at 0x%llx failed with %d",
+            static_cast<unsigned long long>(chunk), error);
+        return nullptr;
+    }
+
+    void *object = ubcGetObject(vnode, 0);
+    if (object == nullptr)
+        return nullptr;
+
+    // Held until shutdown on purpose: committing it unwires the chunk.
+    upl_t upl {};
+    kern_return_t result = objectIoplRequest(
+        object,
+        chunk,
+        static_cast<uint32_t>(compressionChunk),
+        &upl,
+        nullptr,
+        nullptr,
+        UPL_SET_IO_WIRE | UPL_SET_LITE | UPL_SET_INTERNAL | UPL_COPYOUT_FROM,
+        VM_KERN_MEMORY_FILE
+    );
+
+    if (result != KERN_SUCCESS) {
+        SYSLOG(MODULE_SHORT, "wiring chunk at 0x%llx failed with %d",
+            static_cast<unsigned long long>(chunk), result);
+        return nullptr;
+    }
+
+    SYSLOG(MODULE_SHORT, "wired compression chunk at 0x%llx",
+        static_cast<unsigned long long>(chunk));
+    return upl;
+}
+
+static void wireChunks(thread_call_param_t, thread_call_param_t) {
+    IOLockLock(wireLock);
+
+    vnode_t vnode = shuttingDown ? nullptr : cacheVnode;
+    bool retry = false;
+
+    if (vnode != nullptr && vnode_getwithvid(vnode, cacheVnodeVid) == 0) {
+        for (auto &site : sites) {
+            uint64_t chunk = site.pageOffset & ~(compressionChunk - 1);
+            if (site.pageOffset == 0 || isChunkWired(chunk))
+                continue;
+
+            upl_t upl = wireChunk(vnode, chunk);
+            if (upl == nullptr) {
+                retry = true;
+                continue;
+            }
+
+            // Keep the vnode, and with it the VM object the UPLs point to.
+            if (wiredChunkCount == 0)
+                vnode_ref(vnode);
+            wiredUpls[wiredChunkCount] = upl;
+            wiredChunks[wiredChunkCount++] = chunk;
+        }
+        vnode_put(vnode);
+    }
+
+    if (retry && ++wireAttempts < maxWireAttempts) {
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(1, kSecondScale, &deadline);
+        thread_call_enter_delayed(wireCall, deadline);
+    } else if (retry) {
+        SYSLOG(MODULE_SHORT, "giving up wiring after %u attempts", wireAttempts);
+    }
+
+    IOLockUnlock(wireLock);
+}
+
+// reboot_kernel() sends stage 0, kills all processes, syncs, sends stage 1
+// (kIOSystemShutdownNotificationStageRootUnmount), then unmounts every
+// volume. No process is left to use the patched pages, so the patches can
+// stay in place.
+static constexpr int shutdownStageRootUnmount = 1;
+
+static void patchedShutdownNotification(int howto, int stage) {
+    if (stage == shutdownStageRootUnmount && wireLock != nullptr) {
+        IOLockLock(wireLock);
+
+        shuttingDown = true;
+        if (wireCall != nullptr)
+            thread_call_cancel(wireCall);
+
+        for (size_t i = 0; i < wiredChunkCount; i++) {
+            // Committing an IO-wired UPL unwires its pages and frees the UPL.
+            int result = ubc_upl_commit(wiredUpls[i]);
+            if (result != KERN_SUCCESS) {
+                SYSLOG(MODULE_SHORT, "unwiring chunk at 0x%llx failed with %d",
+                    static_cast<unsigned long long>(wiredChunks[i]), result);
+            }
+            wiredUpls[i] = nullptr;
+        }
+
+        if (wiredChunkCount != 0) {
+            vnode_rele(cacheVnode);
+            SYSLOG(MODULE_SHORT, "released %zu wired chunks for shutdown", wiredChunkCount);
+        }
+        wiredChunkCount = 0;
+
+        IOLockUnlock(wireLock);
+    }
+
+    FunctionCast(
+        patchedShutdownNotification,
+        originalShutdownNotification
+    )(howto, stage);
+}
+
 static void patchedCsValidatePage(
     vnode_t vnode,
     memory_object_t pager,
@@ -529,7 +723,9 @@ static void patchedCsValidatePage(
         if (!replaced)
             continue;
 
-        if (site.pageOffset == 0) {
+        bool firstMatch = site.pageOffset == 0;
+
+        if (firstMatch) {
             SYSLOG(
                 MODULE_SHORT,
                 "applied %s patch at offset 0x%llx",
@@ -546,7 +742,14 @@ static void patchedCsValidatePage(
         }
 
         site.pageOffset = pageOffset;
-        cacheVnode = vnode;
+        if (cacheVnode == nullptr) {
+            cacheVnodeVid = vnode_vid(vnode);
+            cacheVnode = vnode;
+        }
+
+        // Wiring blocks and takes VM locks, so it cannot run inside the fault.
+        if (firstMatch && wireCall != nullptr)
+            thread_call_enter(wireCall);
     }
 }
 
@@ -576,6 +779,42 @@ static void pluginStart() {
                 "failed to route _cs_validate_page"
             );
         }
+
+        if (checkKernelArgument("-ruvcnowire")) {
+            SYSLOG(MODULE_SHORT, "chunk wiring disabled by -ruvcnowire");
+            return;
+        }
+
+        ubcGetObject = reinterpret_cast<t_ubcGetObject>(
+            patcher.solveSymbol(KernelPatcher::KernelID, "_ubc_getobject"));
+        objectIoplRequest = reinterpret_cast<t_objectIoplRequest>(
+            patcher.solveSymbol(KernelPatcher::KernelID, "_vm_object_iopl_request"));
+        patcher.clearError();
+
+        wireLock = IOLockAlloc();
+        if (ubcGetObject == nullptr || objectIoplRequest == nullptr || wireLock == nullptr) {
+            SYSLOG(MODULE_SHORT, "chunk wiring unavailable, patched chunks stay unwired");
+            return;
+        }
+
+        // Without the shutdown hook the wiring would block Preboot's unmount.
+        KernelPatcher::RouteRequest shutdownRequest(
+            "_IOSystemShutdownNotification",
+            patchedShutdownNotification,
+            originalShutdownNotification
+        );
+
+        if (!patcher.routeMultipleLong(
+            KernelPatcher::KernelID,
+            &shutdownRequest,
+            1
+        )) {
+            SYSLOG(MODULE_SHORT, "failed to route _IOSystemShutdownNotification, chunks stay unwired");
+            patcher.clearError();
+            return;
+        }
+
+        wireCall = thread_call_allocate(wireChunks, nullptr);
     });
 }
 

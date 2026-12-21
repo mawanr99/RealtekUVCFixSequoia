@@ -1,0 +1,73 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  LILU_VERSION: 1.7.2
+  MACKERNELSDK_COMMIT: 05094e5e88cec7caedbfb35e8449ed0db94bf95b
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run host-side tests
+        run: |
+          for t in repatch wire shutdown; do
+            clang++ -std=c++17 -I Tests/stubs -DPRODUCT_NAME=RealtekUVCFix \
+              -DMODULE_VERSION=0.0.0 "Tests/${t}_test.cpp" -o "$RUNNER_TEMP/${t}_test"
+            "$RUNNER_TEMP/${t}_test"
+          done
+
+      - name: Fetch Lilu SDK and MacKernelSDK
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/lilu.zip" \
+            "https://github.com/acidanthera/Lilu/releases/download/${LILU_VERSION}/Lilu-${LILU_VERSION}-DEBUG.zip"
+          unzip -q "$RUNNER_TEMP/lilu.zip" 'Lilu.kext/*' -d .
+          git clone --quiet https://github.com/acidanthera/MacKernelSDK.git
+          git -C MacKernelSDK checkout --quiet "$MACKERNELSDK_COMMIT"
+
+      - name: Build Release
+        run: |
+          xcodebuild \
+            -project RealtekUVCFix.xcodeproj \
+            -target RealtekUVCFix \
+            -configuration Release \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+          cd build/Release
+          for f in *.zip; do shasum -a 256 "$f" > "$f.sha256"; done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RealtekUVCFix-Release
+          path: |
+            build/Release/*.zip
+            build/Release/*.zip.sha256
+
+      # A MODULE_VERSION without a matching tag on main is published as a release.
+      - name: Release new version
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' \
+            build/Release/RealtekUVCFix.kext/Contents/Info.plist)
+          tag="v$version"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then
+            echo "$tag already released"
+            exit 0
+          fi
+          gh release create "$tag" \
+            --target "$GITHUB_SHA" \
+            --title "RealtekUVCFix $version" \
+            --generate-notes \
+            build/Release/*.zip build/Release/*.zip.sha256
