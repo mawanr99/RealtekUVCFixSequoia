@@ -1,73 +1,219 @@
-name: Build
+name: Build RealtekUVCFix x86_64 for Tahoe
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
+    tags: ["v*"]
   pull_request:
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
-  LILU_VERSION: 1.7.2
-  MACKERNELSDK_COMMIT: 05094e5e88cec7caedbfb35e8449ed0db94bf95b
+  ARCHS: "x86_64"
+  LILU_TAG: "1.7.2"
+  DIST_DIR: "dist"
 
 jobs:
   build:
-    runs-on: macos-15
+    name: Build RealtekUVCFix (x86_64 / Tahoe)
+    runs-on: macos-15-intel
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
 
-      - name: Run host-side tests
+      - name: Pin Xcode 16.4 & verify x86_64 toolchain
+        shell: bash
         run: |
-          for t in repatch wire shutdown; do
-            clang++ -std=c++17 -I Tests/stubs -DPRODUCT_NAME=RealtekUVCFix \
-              -DMODULE_VERSION=0.0.0 "Tests/${t}_test.cpp" -o "$RUNNER_TEMP/${t}_test"
-            "$RUNNER_TEMP/${t}_test"
-          done
+          set -euo pipefail
+          if [ "$(uname -m)" != "x86_64" ]; then
+            echo "::error::Expected x86_64 runner, got $(uname -m)"
+            exit 1
+          fi
+          if [ -d "/Applications/Xcode_16.4.app" ]; then
+            sudo xcode-select -s "/Applications/Xcode_16.4.app/Contents/Developer"
+            echo "DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer" >> "$GITHUB_ENV"
+            echo "Pinned Xcode: /Applications/Xcode_16.4.app"
+          fi
+          xcodebuild -version
+          xcrun clang++ --version | head -n 1
 
-      - name: Fetch Lilu SDK and MacKernelSDK
+      - name: Fetch Lilu Debug SDK & MacKernelSDK if missing
+        shell: bash
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/lilu.zip" \
-            "https://github.com/acidanthera/Lilu/releases/download/${LILU_VERSION}/Lilu-${LILU_VERSION}-DEBUG.zip"
-          unzip -q "$RUNNER_TEMP/lilu.zip" 'Lilu.kext/*' -d .
-          git clone --quiet https://github.com/acidanthera/MacKernelSDK.git
-          git -C MacKernelSDK checkout --quiet "$MACKERNELSDK_COMMIT"
+          set -euo pipefail
+          if [ ! -d "MacKernelSDK" ]; then
+            git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git
+          fi
+          if [ ! -d "Lilu.kext" ]; then
+            ZIP="Lilu-${LILU_TAG}-DEBUG.zip"
+            curl -fsSL -o "/tmp/$ZIP" "https://github.com/acidanthera/Lilu/releases/download/${LILU_TAG}/${ZIP}"
+            rm -rf /tmp/lilu_sdk
+            mkdir -p /tmp/lilu_sdk
+            unzip -q "/tmp/$ZIP" -d /tmp/lilu_sdk
+            LILU_KEXT="$(find /tmp/lilu_sdk -maxdepth 3 -name 'Lilu.kext' -type d | head -n 1 || true)"
+            if [ -z "$LILU_KEXT" ]; then
+              echo "::error::Lilu.kext not found inside $ZIP"
+              exit 1
+            fi
+            cp -R "$LILU_KEXT" ./Lilu.kext
+          fi
 
-      - name: Build Release
+      - name: Verify Tahoe (25G72 / UVC 0x0150) support in source tree
+        shell: python3 {0}
         run: |
+          import pathlib
+          import re
+
+          skip = {".git", "MacKernelSDK", "Lilu.kext", "build", "dist", "Tests"}
+          all_code = []
+
+          for p in sorted(pathlib.Path(".").rglob("*")):
+              if any(part in skip for part in p.parts) or not p.is_file():
+                  continue
+              if p.suffix.lower() in (".cpp", ".hpp", ".h", ".c", ".plist"):
+                  txt = p.read_text(errors="replace")
+                  all_code.append((p, txt))
+                  if p.name == "kern_start.cpp":
+                      for idx, line in enumerate(txt.splitlines(), 1):
+                          if re.search(r"(minKernel|maxKernel|KernelVersion|PRODUCT_NAME)", line):
+                              print(f"{p}:{idx}: {line.strip()}")
+
+          joined = "\n".join(txt for _, txt in all_code)
+          has_tahoe = bool(re.search(r"KernelVersion::Tahoe|25G72|0x0150|L008", joined))
+          if has_tahoe:
+              print("OK: Tahoe UVCFamily (0x0150 / L008) patch definitions detected.")
+          else:
+              print(
+                  "::warning::No Tahoe (0x0150 / 25G72 / KernelVersion::Tahoe) patch signatures found! "
+                  "If this is an older Sequoia fork, sync/pull upstream trungkiengrxer/RealtekUVCFix (0.1.3) first."
+              )
+
+      - name: Run host-side unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d "Tests" ] && [ -d "Tests/stubs" ]; then
+            for t in repatch wire shutdown; do
+              if [ -f "Tests/${t}_test.cpp" ]; then
+                echo "=== Running Tests/${t}_test.cpp ==="
+                clang++ -std=c++17 -I Tests/stubs -DPRODUCT_NAME=RealtekUVCFix -DMODULE_VERSION=0.0.0 "Tests/${t}_test.cpp" -o "/tmp/${t}_test"
+                "/tmp/${t}_test"
+              fi
+            done
+          else
+            echo "No Tests/ directory found; skipping host-side tests."
+          fi
+
+      - name: Build RealtekUVCFix.kext (Release, x86_64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d "RealtekUVCFix.xcodeproj" ]; then
+            echo "::error::RealtekUVCFix.xcodeproj not found at repository root."
+            exit 1
+          fi
+
           xcodebuild \
             -project RealtekUVCFix.xcodeproj \
             -target RealtekUVCFix \
             -configuration Release \
+            ARCHS="$ARCHS" \
+            "EXCLUDED_ARCHS=arm64 arm64e" \
+            ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
             build
-          cd build/Release
-          for f in *.zip; do shasum -a 256 "$f" > "$f.sha256"; done
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: RealtekUVCFix-Release
-          path: |
-            build/Release/*.zip
-            build/Release/*.zip.sha256
+          ls -la build/Release
 
-      # A MODULE_VERSION without a matching tag on main is published as a release.
-      - name: Release new version
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Audit x86_64 slice, Info.plist & package zip + sha256
+        shell: python3 {0}
         run: |
-          version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' \
-            build/Release/RealtekUVCFix.kext/Contents/Info.plist)
-          tag="v$version"
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then
-            echo "$tag already released"
-            exit 0
-          fi
-          gh release create "$tag" \
-            --target "$GITHUB_SHA" \
-            --title "RealtekUVCFix $version" \
-            --generate-notes \
-            build/Release/*.zip build/Release/*.zip.sha256
+          import hashlib
+          import os
+          import pathlib
+          import plistlib
+          import subprocess
+          import sys
+
+          out_dir = pathlib.Path("build/Release")
+          dist_dir = pathlib.Path(os.environ["DIST_DIR"])
+          dist_dir.mkdir(parents=True, exist_ok=True)
+
+          kext = out_dir / "RealtekUVCFix.kext"
+          if not kext.is_dir():
+              found = sorted(out_dir.glob("*.kext"))
+              if not found:
+                  print("::error::No .kext built in build/Release")
+                  sys.exit(1)
+              kext = found[0]
+
+          plist_path = kext / "Contents" / "Info.plist"
+          subprocess.check_call(["plutil", "-lint", str(plist_path)])
+          with plist_path.open("rb") as f:
+              pl = plistlib.load(f)
+
+          print(f"Bundle ID: {pl.get('CFBundleIdentifier', '')}")
+          print(f"Version: {pl.get('CFBundleShortVersionString', '')}")
+
+          bin_path = kext / "Contents" / "MacOS" / pl["CFBundleExecutable"]
+          arches = subprocess.check_output(["lipo", "-archs", str(bin_path)], text=True).strip()
+          print(f"Architectures: {arches}")
+          if "x86_64" not in arches.split():
+              print("::error::Missing x86_64 slice")
+              sys.exit(1)
+
+          for k, v in sorted(pl.get("OSBundleLibraries", {}).items()):
+              print(f"  {k}: {v}")
+
+          short_sha = os.environ["GITHUB_SHA"][:7]
+          pkg_dir = pathlib.Path("/tmp/ruvc_pkg")
+          if pkg_dir.exists():
+              import shutil
+              shutil.rmtree(pkg_dir)
+          pkg_dir.mkdir(parents=True)
+
+          subprocess.check_call(["cp", "-R", str(kext), str(pkg_dir / kext.name)])
+          for dsym in sorted(out_dir.glob("*.dSYM")):
+              subprocess.check_call(["cp", "-R", str(dsym), str(pkg_dir / dsym.name)])
+
+          zip_name = f"RealtekUVCFix-Tahoe-x86_64-{short_sha}.zip"
+          zip_path = dist_dir / zip_name
+          subprocess.check_call(["zip", "-r", str(zip_path.resolve()), "."], cwd=str(pkg_dir))
+          sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+          (dist_dir / f"{zip_name}.sha256").write_text(f"{sha}  {zip_name}\n")
+          print(f"Packaged {zip_path} ({sha})")
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: RealtekUVCFix-Tahoe-x86_64
+          path: ${{ env.DIST_DIR }}/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: release-assets/*.zip release-assets/*.sha256
+          generate_release_notes: true
