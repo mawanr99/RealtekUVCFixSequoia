@@ -19,20 +19,20 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Verify macOS 15.8.2
+      - name: Verify macOS 15.8.5
         shell: bash
         run: |
           set -euo pipefail
 
           sw_vers
 
-          [[ "$(sw_vers -productVersion)" == "15.8.2" ]] || {
-            echo "::error::Expected macOS 15.8.2"
+          [[ "$(sw_vers -productVersion)" == "15.8.5" ]] || {
+            echo "::error::Expected macOS 15.8.5"
             exit 1
           }
 
-          [[ "$(sw_vers -buildVersion)" == "24H232" ]] || {
-            echo "::error::Expected build 24H232"
+          [[ "$(sw_vers -buildVersion)" == "24H350" ]] || {
+            echo "::error::Expected build 24H350"
             exit 1
           }
 
