@@ -13,7 +13,7 @@ permissions:
 jobs:
   build:
     name: Build Kext - macOS Sequoia
-    runs-on: macos-15
+    runs-on: macos-15-intel
 
     steps:
       - name: Checkout source
